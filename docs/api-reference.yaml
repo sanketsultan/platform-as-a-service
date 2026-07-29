@@ -1,0 +1,520 @@
+openapi: 3.1.0
+info:
+  title: Platform as a Service API
+  description: |
+    Internal self-service platform for provisioning Well-Architected infrastructure.
+    
+    Every resource provisioned through this API is **Well-Architected by default** — 
+    the six pillars of the AWS Well-Architected Framework are encoded into the 
+    provisioners, policies, and bootstrap processes.
+    
+    ## Authentication
+    
+    All endpoints (except `/health`, `/ready`, and `/api/v1/auth/token`) require 
+    a valid JWT Bearer token in the `Authorization` header.
+    
+    ```
+    Authorization: Bearer <token>
+    ```
+    
+    Get a token via `POST /api/v1/auth/token` or using the CLI: `platform login`.
+    
+    ## Resource Lifecycle
+    
+    ```
+    POST /resources → validated/approved
+         ↓
+    POST /resources/{id}/approve → approved (if manual approval required)
+         ↓
+    POST /resources/{id}/provision → provisioning → bootstrapping → ready
+         ↓
+    DELETE /resources/{id} → decommissioning → deleted
+    ```
+    
+    ## Rate Limiting
+    
+    API is rate-limited to 100 requests per minute per client.
+    Rate limit headers are included in every response:
+    - `X-RateLimit-Limit`
+    - `X-RateLimit-Remaining`
+    - `X-RateLimit-Reset`
+    
+  version: 0.1.0
+  contact:
+    name: Platform Team
+  license:
+    name: MIT
+
+servers:
+  - url: http://localhost:8000
+    description: Local development
+  - url: https://platform.internal
+    description: Production
+
+tags:
+  - name: auth
+    description: Authentication and token management
+  - name: resources
+    description: Resource lifecycle management
+  - name: health
+    description: Health and readiness probes
+
+paths:
+  /api/v1/auth/token:
+    post:
+      tags: [auth]
+      summary: Get access token
+      description: Issue a JWT access token for API authentication.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TokenRequest'
+      responses:
+        '200':
+          description: Token issued successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenResponse'
+
+  /api/v1/resources:
+    post:
+      tags: [resources]
+      summary: Create a new resource
+      description: |
+        Request provisioning of infrastructure. The resource goes through:
+        1. Structural validation (region, team, tags)
+        2. Well-Architected pillar enforcement (all 6 pillars)
+        3. Quota check
+        4. Approval evaluation (auto or manual)
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateResourceRequest'
+            examples:
+              kubernetes_cluster:
+                summary: Production Kubernetes Cluster
+                value:
+                  kind: KubernetesCluster
+                  team: payments
+                  environment: production
+                  region: us-east-1
+                  size: medium
+                  spec:
+                    kubernetes_version: "1.29"
+                    addons: ["ingress-nginx", "cert-manager"]
+                  metadata:
+                    cost_center: eng-001
+                    project: payments-v2
+              database:
+                summary: Development Database
+                value:
+                  kind: Database
+                  team: orders
+                  environment: development
+                  region: us-west-2
+                  size: small
+                  spec:
+                    engine: postgresql
+                    version: "15"
+                  metadata:
+                    ttl_hours: 48
+      responses:
+        '201':
+          description: Resource created and validated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResourceResponse'
+        '422':
+          description: Validation failed or Well-Architected violation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Quota exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+    get:
+      tags: [resources]
+      summary: List resources
+      description: List all resources with optional filters and pagination.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: team
+          in: query
+          schema: { type: string }
+          description: Filter by team name
+        - name: environment
+          in: query
+          schema: { type: string, enum: [production, staging, development] }
+        - name: status
+          in: query
+          schema: { type: string, enum: [requested, validated, approved, provisioning, bootstrapping, ready, updating, decommissioning, deleted, failed] }
+        - name: kind
+          in: query
+          schema: { type: string, enum: [KubernetesCluster, Database, Network, Storage] }
+        - name: page
+          in: query
+          schema: { type: integer, default: 1, minimum: 1 }
+        - name: page_size
+          in: query
+          schema: { type: integer, default: 20, minimum: 1, maximum: 100 }
+      responses:
+        '200':
+          description: Paginated list of resources
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResourceListResponse'
+
+  /api/v1/resources/{resource_id}:
+    get:
+      tags: [resources]
+      summary: Get resource details
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      responses:
+        '200':
+          description: Resource details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResourceResponse'
+        '404':
+          description: Resource not found
+
+    delete:
+      tags: [resources]
+      summary: Decommission a resource
+      description: |
+        Begin decommissioning. Destroys infrastructure and transitions to deleted.
+        Only valid from `ready` or `failed` states.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      responses:
+        '202':
+          description: Decommissioning initiated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: string }
+                  status: { type: string }
+                  message: { type: string }
+        '409':
+          description: Invalid state for decommissioning
+
+  /api/v1/resources/{resource_id}/approve:
+    post:
+      tags: [resources]
+      summary: Approve a resource
+      description: Manually approve a resource that requires approval (production clusters, xlarge resources).
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      responses:
+        '200':
+          description: Resource approved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResourceResponse'
+        '409':
+          description: Resource is not in a state that can be approved
+
+  /api/v1/resources/{resource_id}/provision:
+    post:
+      tags: [resources]
+      summary: Start provisioning
+      description: |
+        Trigger infrastructure provisioning for an approved resource.
+        Transitions: approved → provisioning → bootstrapping → ready.
+        
+        Bootstrap includes: RBAC, network policies, observability, security agents, 
+        cost controls, GitOps, and resource-specific steps.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      responses:
+        '202':
+          description: Provisioning started
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: string }
+                  status: { type: string }
+                  message: { type: string }
+                  bootstrap_results:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/BootstrapStepResult'
+        '409':
+          description: Resource is not in approved state
+
+  /api/v1/resources/{resource_id}/compliance:
+    get:
+      tags: [resources]
+      summary: Get compliance status
+      description: Run a Well-Architected compliance scan across all 6 pillars.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      responses:
+        '200':
+          description: Compliance report
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ComplianceResponse'
+
+  /api/v1/resources/{resource_id}/events:
+    get:
+      tags: [resources]
+      summary: Get event history
+      description: Get the audit trail of lifecycle events for a resource.
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+        - name: limit
+          in: query
+          schema: { type: integer, default: 50, minimum: 1, maximum: 200 }
+      responses:
+        '200':
+          description: Event history
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventListResponse'
+
+  /health:
+    get:
+      tags: [health]
+      summary: Liveness probe
+      responses:
+        '200':
+          description: Service is alive
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: healthy }
+                  timestamp: { type: string, format: date-time }
+
+  /ready:
+    get:
+      tags: [health]
+      summary: Readiness probe
+      responses:
+        '200':
+          description: Service is ready to accept traffic
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    ResourceId:
+      name: resource_id
+      in: path
+      required: true
+      schema: { type: string }
+      description: Resource identifier (e.g., res-a1b2c3d4e5f6)
+
+  schemas:
+    TokenRequest:
+      type: object
+      required: [user, team]
+      properties:
+        user: { type: string, description: Username, example: john.doe }
+        team: { type: string, description: Team name, example: payments }
+        roles:
+          type: array
+          items: { type: string }
+          default: [user]
+          example: [user, admin]
+
+    TokenResponse:
+      type: object
+      properties:
+        access_token: { type: string }
+        token_type: { type: string, example: bearer }
+        expires_in_minutes: { type: integer, example: 30 }
+        user: { type: string }
+        team: { type: string }
+        roles:
+          type: array
+          items: { type: string }
+
+    CreateResourceRequest:
+      type: object
+      required: [kind, team, environment]
+      properties:
+        kind:
+          type: string
+          enum: [KubernetesCluster, Database, Network, Storage, Cache, MessageQueue]
+        team: { type: string, minLength: 2, maxLength: 64 }
+        environment:
+          type: string
+          enum: [production, staging, development]
+        region:
+          type: string
+          default: us-east-1
+          description: "Supported: us-east-1, us-east-2, us-west-1, us-west-2, eu-west-1, eu-west-2, eu-central-1, ap-southeast-1, ap-southeast-2, ap-northeast-1"
+        size:
+          type: string
+          enum: [small, medium, large, xlarge]
+          default: medium
+        spec:
+          type: object
+          description: Resource-type-specific configuration
+        metadata:
+          type: object
+          properties:
+            cost_center: { type: string, description: Required for production }
+            project: { type: string }
+            ttl_hours: { type: integer, description: Required for non-production (default 72h) }
+            notes: { type: string }
+            labels: { type: object, additionalProperties: { type: string } }
+
+    ResourceResponse:
+      type: object
+      properties:
+        id: { type: string, example: res-fa6ed926be0b }
+        kind: { type: string }
+        team: { type: string }
+        environment: { type: string }
+        region: { type: string }
+        size: { type: string }
+        status: { type: string }
+        well_architected:
+          $ref: '#/components/schemas/WellArchitectedStatus'
+        applied_defaults: { type: object }
+        spec: { type: object }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        ready_at: { type: string, format: date-time, nullable: true }
+        estimated_ready_at: { type: string, format: date-time }
+        links:
+          $ref: '#/components/schemas/ResourceLinks'
+
+    ResourceListResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ResourceResponse'
+        total: { type: integer }
+        page: { type: integer }
+        page_size: { type: integer }
+        has_next: { type: boolean }
+
+    WellArchitectedStatus:
+      type: object
+      properties:
+        security: { type: string, example: enforced }
+        reliability: { type: string, example: enforced }
+        cost_optimization: { type: string, example: enforced }
+        performance: { type: string, example: enforced }
+        operational_excellence: { type: string, example: enforced }
+        sustainability: { type: string, example: enforced }
+
+    ResourceLinks:
+      type: object
+      properties:
+        self: { type: string }
+        credentials: { type: string }
+        events: { type: string }
+        compliance: { type: string }
+        cost: { type: string }
+
+    ComplianceResponse:
+      type: object
+      properties:
+        resource_id: { type: string }
+        overall_status: { type: string, enum: [compliant, non_compliant, warning] }
+        last_scanned_at: { type: string, format: date-time }
+        pillars:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/PillarCompliance'
+
+    PillarCompliance:
+      type: object
+      properties:
+        status: { type: string }
+        checks_passed: { type: integer }
+        checks_total: { type: integer }
+        findings:
+          type: array
+          items:
+            type: object
+            properties:
+              check: { type: string }
+              passed: { type: boolean }
+              message: { type: string }
+              severity: { type: string }
+              remediation: { type: string, nullable: true }
+
+    EventListResponse:
+      type: object
+      properties:
+        resource_id: { type: string }
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/Event'
+        total: { type: integer }
+
+    Event:
+      type: object
+      properties:
+        id: { type: string }
+        type: { type: string, example: resource.ready }
+        timestamp: { type: string, format: date-time }
+        actor: { type: string }
+        payload: { type: object }
+
+    BootstrapStepResult:
+      type: object
+      properties:
+        step: { type: string, example: rbac_setup }
+        success: { type: boolean }
+        critical: { type: boolean }
+        message: { type: string }
+        error: { type: string, nullable: true }
+        outputs: { type: object }
+
+    ErrorResponse:
+      type: object
+      properties:
+        error: { type: string }
+        message: { type: string }
+        details: { type: object }

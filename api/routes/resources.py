@@ -3,6 +3,8 @@ Resource API routes.
 
 Handles CRUD operations for platform resources.
 This is the main API surface that teams interact with.
+
+All lifecycle operations are delegated to the ResourceOrchestrator.
 """
 
 from __future__ import annotations
@@ -24,11 +26,8 @@ from api.schema.resources import (
     ResourceResponse,
     WellArchitectedStatusResponse,
 )
-from core.events import (
-    EventType,
-    create_lifecycle_event,
-    get_event_bus,
-)
+from bootstrap import create_default_bootstrapper
+from core.events import get_event_bus
 from core.models.base import (
     CostTags,
     Environment,
@@ -37,14 +36,25 @@ from core.models.base import (
     ResourceMetadata,
     ResourceStatus,
 )
-from core.policies.validation import validate_resource_request
-from core.state_machine import ResourceStateMachine
+from core.orchestrator import ResourceOrchestrator
+from provisioners.base import create_default_registry
 from well_architected.validator import validate_well_architected
 
 router = APIRouter(prefix="/api/v1/resources", tags=["resources"])
 
 # In-memory resource store (replaced by database in production)
 _resources: dict[str, Resource] = {}
+
+
+def _get_orchestrator() -> ResourceOrchestrator:
+    """Get or create the resource orchestrator."""
+    registry = create_default_registry()
+    bootstrapper = create_default_bootstrapper()
+    return ResourceOrchestrator(
+        provisioner_registry=registry,
+        event_bus=get_event_bus(),
+        bootstrapper=bootstrapper,
+    )
 
 
 def _get_resource_or_404(resource_id: str) -> Resource:
@@ -114,10 +124,10 @@ async def create_resource(
     request: Request,
     body: CreateResourceRequest,
 ) -> ResourceResponse:
-    """Create a new resource through the platform."""
-    # Build the domain resource
+    """Create a new resource through the platform via the orchestrator."""
     actor = getattr(request.state, "user", "anonymous")
 
+    # Build the domain resource
     resource = Resource(
         kind=body.kind,
         team=body.team,
@@ -139,72 +149,104 @@ async def create_resource(
         ),
     )
 
-    # Layer 1: Structural validation
-    validation_result = validate_resource_request(resource)
-    if not validation_result.valid:
+    # Delegate to orchestrator for full validation + approval pipeline
+    orchestrator = _get_orchestrator()
+    existing = list(_resources.values())
+    result = await orchestrator.submit_request(resource, existing_resources=existing, actor=actor)
+
+    if not result.success:
+        # Determine the right error code based on which step failed
+        if result.step == "validation":
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "validation_error",
+                    "message": "Request validation failed",
+                    "findings": [
+                        {"field": f.field, "message": f.message, "code": f.code}
+                        for f in (result.validation_result.errors if result.validation_result else [])
+                    ],
+                },
+            )
+        if result.step == "well_architected":
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "well_architected_violation",
+                    "message": "Resource does not meet Well-Architected requirements",
+                    "details": result.error,
+                },
+            )
+        if result.step == "quota":
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "error": "quota_exceeded",
+                    "message": result.error,
+                },
+            )
         raise HTTPException(
             status_code=422,
-            detail={
-                "error": "validation_error",
-                "message": "Request validation failed",
-                "findings": [
-                    {"field": f.field, "message": f.message, "code": f.code} for f in validation_result.errors
-                ],
-            },
+            detail={"error": "request_failed", "message": result.error},
         )
-
-    # Layer 2: Well-Architected validation
-    wa_result = validate_well_architected(resource)
-    if not wa_result.is_compliant and wa_result.overall_status == "non_compliant":
-        # Collect failed enforced checks
-        failed_checks = []
-        for pillar_result in wa_result.pillars.values():
-            for check in pillar_result.checks:
-                if not check.passed and check.enforced:
-                    failed_checks.append(
-                        {"pillar": pillar_result.pillar, "check": check.name, "message": check.message}
-                    )
-
-        raise HTTPException(
-            status_code=422,
-            detail={
-                "error": "well_architected_violation",
-                "message": "Resource does not meet Well-Architected requirements",
-                "findings": failed_checks,
-            },
-        )
-
-    # Transition to VALIDATED
-    ResourceStateMachine.transition(resource, ResourceStatus.VALIDATED, actor=actor)
 
     # Store the resource
     _resources[resource.id] = resource
 
-    # Emit events
-    event_bus = get_event_bus()
-    await event_bus.publish(
-        create_lifecycle_event(
-            event_type=EventType.RESOURCE_REQUESTED,
-            resource_id=resource.id,
-            resource_kind=resource.kind,
-            team=resource.team,
-            environment=resource.environment,
-            actor=actor,
-            payload={"size": resource.size, "region": resource.region},
-        )
-    )
-    await event_bus.publish(
-        create_lifecycle_event(
-            event_type=EventType.RESOURCE_VALIDATED,
-            resource_id=resource.id,
-            resource_kind=resource.kind,
-            team=resource.team,
-            environment=resource.environment,
-            actor=actor,
-        )
-    )
+    return _build_resource_response(resource)
+
+
+@router.post(
+    "/{resource_id}/approve",
+    response_model=ResourceResponse,
+    summary="Approve a resource",
+    description="Manually approve a resource that requires approval.",
+)
+async def approve_resource(request: Request, resource_id: str) -> ResourceResponse:
+    """Manually approve a resource request."""
+    resource = _get_resource_or_404(resource_id)
+    actor = getattr(request.state, "user", "anonymous")
+
+    orchestrator = _get_orchestrator()
+    result = await orchestrator.approve(resource, actor=actor)
+
+    if not result.success:
+        raise HTTPException(status_code=409, detail=result.error)
 
     return _build_resource_response(resource)
+
+
+@router.post(
+    "/{resource_id}/provision",
+    status_code=202,
+    summary="Start provisioning",
+    description="Trigger provisioning for an approved resource. "
+    "This is an async operation — the resource will transition through states.",
+)
+async def provision_resource(request: Request, resource_id: str) -> dict[str, Any]:
+    """Start provisioning an approved resource."""
+    resource = _get_resource_or_404(resource_id)
+    actor = getattr(request.state, "user", "anonymous")
+
+    orchestrator = _get_orchestrator()
+    result = await orchestrator.start_provisioning(resource, actor=actor)
+
+    if not result.success:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "provisioning_failed",
+                "message": result.error,
+                "step": result.step,
+            },
+        )
+
+    return {
+        "id": resource.id,
+        "status": resource.status,
+        "message": result.message,
+        "bootstrap_results": result.bootstrap_results,
+    }
 
 
 @router.get(
@@ -268,7 +310,7 @@ async def get_resource(resource_id: str) -> ResourceResponse:
     description="Begin decommissioning a resource. The resource will be cleaned up asynchronously.",
 )
 async def delete_resource(request: Request, resource_id: str) -> dict[str, Any]:
-    """Decommission a resource."""
+    """Decommission a resource via the orchestrator."""
     resource = _get_resource_or_404(resource_id)
     actor = getattr(request.state, "user", "anonymous")
 
@@ -278,35 +320,19 @@ async def delete_resource(request: Request, resource_id: str) -> dict[str, Any]:
             detail=f"Resource is already in '{resource.status}' state",
         )
 
-    # Transition to decommissioning — only valid from READY or FAILED states
-    from core.state_machine import InvalidTransitionError
+    orchestrator = _get_orchestrator()
+    result = await orchestrator.decommission(resource, actor=actor)
 
-    try:
-        ResourceStateMachine.decommission(resource, reason="User requested decommission", actor=actor)
-    except InvalidTransitionError as err:
+    if not result.success:
         raise HTTPException(
             status_code=409,
-            detail=f"Cannot decommission resource in '{resource.status}' state. "
-            f"Resource must be in 'ready' or 'failed' state.",
-        ) from err
-
-    # Emit event
-    event_bus = get_event_bus()
-    await event_bus.publish(
-        create_lifecycle_event(
-            event_type=EventType.RESOURCE_DECOMMISSIONING_STARTED,
-            resource_id=resource.id,
-            resource_kind=resource.kind,
-            team=resource.team,
-            environment=resource.environment,
-            actor=actor,
+            detail=result.error,
         )
-    )
 
     return {
         "id": resource.id,
         "status": resource.status,
-        "message": "Resource decommissioning initiated",
+        "message": result.message,
     }
 
 
