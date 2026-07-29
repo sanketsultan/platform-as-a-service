@@ -27,6 +27,20 @@ go.work.sum
 # env file
 .env
 
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
 # Editor/IDE
 # .idea/
 # .vscode/
