@@ -14,6 +14,7 @@ from api.middleware.rate_limit import RateLimitMiddleware
 from api.middleware.request_id import RequestIDMiddleware
 from api.routes.auth import router as auth_router
 from api.routes.health import router as health_router
+from api.routes.operations import router as operations_router
 from api.routes.resources import router as resources_router
 
 
@@ -60,6 +61,7 @@ def create_app(dev_mode: bool = True) -> FastAPI:
     app.include_router(health_router)
     app.include_router(auth_router)
     app.include_router(resources_router)
+    app.include_router(operations_router)
 
     return app
 

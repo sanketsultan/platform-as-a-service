@@ -92,7 +92,12 @@ class TerraformProvisioner(Provisioner):
 
     @property
     def supported_kinds(self) -> set[ResourceKind]:
-        return {ResourceKind.KUBERNETES_CLUSTER, ResourceKind.DATABASE}
+        return {
+            ResourceKind.KUBERNETES_CLUSTER,
+            ResourceKind.DATABASE,
+            ResourceKind.NETWORK,
+            ResourceKind.STORAGE,
+        }
 
     async def validate(self, resource: Resource) -> ProvisionResult:
         """
@@ -346,9 +351,8 @@ class TerraformProvisioner(Provisioner):
         module_map: dict[ResourceKind, str] = {
             ResourceKind.KUBERNETES_CLUSTER: "eks-cluster",
             ResourceKind.DATABASE: "rds-instance",
-            # Future:
-            # ResourceKind.NETWORK: "vpc-network",
-            # ResourceKind.STORAGE: "s3-bucket",
+            ResourceKind.NETWORK: "vpc-network",
+            ResourceKind.STORAGE: "s3-bucket",
         }
 
         module_name = module_map.get(resource.kind)
@@ -368,6 +372,10 @@ class TerraformProvisioner(Provisioner):
             return self._build_eks_variables(resource)
         if resource.kind == ResourceKind.DATABASE:
             return self._build_rds_variables(resource)
+        if resource.kind == ResourceKind.NETWORK:
+            return self._build_vpc_variables(resource)
+        if resource.kind == ResourceKind.STORAGE:
+            return self._build_s3_variables(resource)
 
         # Generic fallback
         return {
