@@ -92,7 +92,7 @@ class TerraformProvisioner(Provisioner):
 
     @property
     def supported_kinds(self) -> set[ResourceKind]:
-        return {ResourceKind.KUBERNETES_CLUSTER, ResourceKind.DATABASE}
+        return {ResourceKind.KUBERNETES_CLUSTER, ResourceKind.DATABASE, ResourceKind.NETWORK, ResourceKind.STORAGE}
 
     async def validate(self, resource: Resource) -> ProvisionResult:
         """
@@ -346,9 +346,8 @@ class TerraformProvisioner(Provisioner):
         module_map: dict[ResourceKind, str] = {
             ResourceKind.KUBERNETES_CLUSTER: "eks-cluster",
             ResourceKind.DATABASE: "rds-instance",
-            # Future:
-            # ResourceKind.NETWORK: "vpc-network",
-            # ResourceKind.STORAGE: "s3-bucket",
+            ResourceKind.NETWORK: "vpc-network",
+            ResourceKind.STORAGE: "s3-bucket",
         }
 
         module_name = module_map.get(resource.kind)
@@ -368,6 +367,10 @@ class TerraformProvisioner(Provisioner):
             return self._build_eks_variables(resource)
         if resource.kind == ResourceKind.DATABASE:
             return self._build_rds_variables(resource)
+        if resource.kind == ResourceKind.NETWORK:
+            return self._build_vpc_variables(resource)
+        if resource.kind == ResourceKind.STORAGE:
+            return self._build_s3_variables(resource)
 
         # Generic fallback
         return {
@@ -472,6 +475,46 @@ class TerraformProvisioner(Provisioner):
             "deletion_protection": deletion_protection,
             "environment": resource.environment,
             "team": resource.team,
+            "tags": self._build_tags(resource),
+        }
+
+        return variables
+
+    def _build_vpc_variables(self, resource: Resource) -> dict[str, Any]:
+        """Build Terraform variables for a VPC network."""
+        spec = resource.spec if isinstance(resource.spec, dict) else {}
+
+        # Environment-specific defaults
+        single_nat = resource.environment != Environment.PRODUCTION
+        azs = 3 if resource.environment == Environment.PRODUCTION else 2
+
+        variables = {
+            "vpc_name": f"platform-{resource.team}-{resource.id}",
+            "cidr_block": spec.get("cidr_block", "10.0.0.0/16"),
+            "availability_zones": spec.get("availability_zones", azs),
+            "single_nat_gateway": spec.get("single_nat_gateway", single_nat),
+            "enable_flow_logs": True,
+            "vpc_endpoints": spec.get("vpc_endpoints", ["s3", "dynamodb"]),
+            "region": resource.region,
+            "team": resource.team,
+            "environment": resource.environment,
+            "tags": self._build_tags(resource),
+        }
+
+        return variables
+
+    def _build_s3_variables(self, resource: Resource) -> dict[str, Any]:
+        """Build Terraform variables for an S3 bucket."""
+        spec = resource.spec if isinstance(resource.spec, dict) else {}
+
+        variables = {
+            "bucket_name": f"platform-{resource.team}-{resource.id}",
+            "versioning_enabled": spec.get("versioning_enabled", True),
+            "lifecycle_rules_enabled": spec.get("lifecycle_rules", True),
+            "lifecycle_transition_days": spec.get("lifecycle_transition_days", 90),
+            "access_logging_enabled": spec.get("access_logging_enabled", True),
+            "team": resource.team,
+            "environment": resource.environment,
             "tags": self._build_tags(resource),
         }
 

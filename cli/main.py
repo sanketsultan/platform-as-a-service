@@ -175,6 +175,96 @@ def create_database(
         sys.exit(1)
 
 
+@create.command("network")
+@click.option("--team", "-t", required=True, help="Team name")
+@click.option("--env", "-e", required=True, type=click.Choice(["production", "staging", "development"]))
+@click.option("--size", "-s", default="medium", type=click.Choice(["small", "medium", "large", "xlarge"]))
+@click.option("--region", "-r", default="us-east-1", help="AWS region")
+@click.option("--cidr", default="10.0.0.0/16", help="VPC CIDR block")
+@click.option("--cost-center", help="Cost center (required for production)")
+@click.pass_obj
+def create_network(
+    client: PlatformClient,
+    team: str,
+    env: str,
+    size: str,
+    region: str,
+    cidr: str,
+    cost_center: str | None,
+) -> None:
+    """Create a VPC network."""
+    payload = {
+        "kind": "Network",
+        "team": team,
+        "environment": env,
+        "region": region,
+        "size": size,
+        "spec": {"cidr_block": cidr},
+        "metadata": {},
+    }
+    if cost_center:
+        payload["metadata"]["cost_center"] = cost_center
+    if env != "production":
+        payload["metadata"]["ttl_hours"] = 168  # 7 days for networks
+
+    try:
+        result = client.create_resource(payload)
+        click.echo(f"✓ Network created: {result['id']}")
+        click.echo(f"  Status: {result['status']}")
+        click.echo(f"  CIDR: {cidr} | Region: {region}")
+        if result["status"] == "approved":
+            click.echo(f"  → Ready to provision. Run: platform provision {result['id']}")
+        elif result["status"] == "validated":
+            click.echo(f"  ⚠ Requires approval. Run: platform approve {result['id']}")
+    except Exception as e:
+        click.echo(f"✗ Failed: {e}", err=True)
+        sys.exit(1)
+
+
+@create.command("storage")
+@click.option("--team", "-t", required=True, help="Team name")
+@click.option("--env", "-e", required=True, type=click.Choice(["production", "staging", "development"]))
+@click.option("--size", "-s", default="medium", type=click.Choice(["small", "medium", "large", "xlarge"]))
+@click.option("--region", "-r", default="us-east-1", help="AWS region")
+@click.option("--versioning/--no-versioning", default=True, help="Enable versioning")
+@click.option("--cost-center", help="Cost center (required for production)")
+@click.pass_obj
+def create_storage(
+    client: PlatformClient,
+    team: str,
+    env: str,
+    size: str,
+    region: str,
+    versioning: bool,
+    cost_center: str | None,
+) -> None:
+    """Create an S3 storage bucket."""
+    payload = {
+        "kind": "Storage",
+        "team": team,
+        "environment": env,
+        "region": region,
+        "size": size,
+        "spec": {"versioning_enabled": versioning},
+        "metadata": {},
+    }
+    if cost_center:
+        payload["metadata"]["cost_center"] = cost_center
+    if env != "production":
+        payload["metadata"]["ttl_hours"] = 168
+
+    try:
+        result = client.create_resource(payload)
+        click.echo(f"✓ Storage created: {result['id']}")
+        click.echo(f"  Status: {result['status']}")
+        click.echo(f"  Versioning: {'enabled' if versioning else 'disabled'}")
+        if result["status"] == "approved":
+            click.echo(f"  → Ready to provision. Run: platform provision {result['id']}")
+    except Exception as e:
+        click.echo(f"✗ Failed: {e}", err=True)
+        sys.exit(1)
+
+
 # --- List ---
 
 
