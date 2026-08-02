@@ -1,0 +1,38 @@
+import { Routes, Route, Navigate } from 'react-router-dom';
+import { isAuthenticated } from './api/client';
+import Layout from './components/Layout';
+import LoginPage from './pages/LoginPage';
+import DashboardPage from './pages/DashboardPage';
+import ResourcesPage from './pages/ResourcesPage';
+import ResourceDetailPage from './pages/ResourceDetailPage';
+import CreateResourcePage from './pages/CreateResourcePage';
+import OperationsPage from './pages/OperationsPage';
+
+function ProtectedRoute({ children }) {
+  if (!isAuthenticated()) {
+    return <Navigate to="/login" replace />;
+  }
+  return children;
+}
+
+export default function App() {
+  return (
+    <Routes>
+      <Route path="/login" element={<LoginPage />} />
+      <Route
+        path="/"
+        element={
+          <ProtectedRoute>
+            <Layout />
+          </ProtectedRoute>
+        }
+      >
+        <Route index element={<DashboardPage />} />
+        <Route path="resources" element={<ResourcesPage />} />
+        <Route path="resources/new" element={<CreateResourcePage />} />
+        <Route path="resources/:id" element={<ResourceDetailPage />} />
+        <Route path="operations" element={<OperationsPage />} />
+      </Route>
+    </Routes>
+  );
+}

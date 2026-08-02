@@ -75,6 +75,17 @@ docker-down: ## Stop all Docker Compose services
 docker-logs: ## Tail logs from Docker Compose services
 	docker compose logs -f
 
+# --- Portal (Developer UI) ---
+
+portal-install: ## Install portal dependencies
+	cd portal && npm install
+
+portal-dev: ## Run portal dev server (http://localhost:3000)
+	cd portal && npm run dev
+
+portal-build: ## Build portal for production
+	cd portal && npm run build
+
 # --- Cleanup ---
 
 clean: ## Remove build artifacts and caches

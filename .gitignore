@@ -44,3 +44,7 @@ htmlcov/
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Portal (Node.js)
+portal/node_modules/
+portal/dist/
