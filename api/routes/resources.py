@@ -1,10 +1,10 @@
 """
-Resource API routes.
+Resource API routes — with RBAC enforcement.
 
-Handles CRUD operations for platform resources.
-This is the main API surface that teams interact with.
-
-All lifecycle operations are delegated to the ResourceOrchestrator.
+Permission model:
+- Users: create (own team), list/get (own team), provision (own team), delete (own team, dev only)
+- Admins: all user permissions + approve/reject + view all teams + delete any
+- Platform-admins: full access to everything
 """
 
 from __future__ import annotations
@@ -12,8 +12,9 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
+from api.dependencies import get_current_user, require_admin
 from api.schema.resources import (
     ComplianceCheckResponse,
     ComplianceResponse,
@@ -37,6 +38,7 @@ from core.models.base import (
     ResourceStatus,
 )
 from core.orchestrator import ResourceOrchestrator
+from core.rbac import UserContext
 from provisioners.base import create_default_registry
 from well_architected.validator import validate_well_architected
 
@@ -65,11 +67,19 @@ def _get_resource_or_404(resource_id: str) -> Resource:
     return resource
 
 
+def _enforce_team_access(user_ctx: UserContext, resource: Resource) -> None:
+    """Raise 403 if user can't access this resource's team."""
+    if not user_ctx.can_access_team(resource.team):
+        raise HTTPException(
+            status_code=403,
+            detail=f"You don't have access to team '{resource.team}' resources",
+        )
+
+
 def _build_resource_response(resource: Resource) -> ResourceResponse:
     """Convert a domain Resource to an API response."""
     base_url = "/api/v1/resources"
 
-    # Build spec dict based on resource type
     spec_dict = resource.spec
     if not isinstance(spec_dict, dict):
         spec_dict = resource.spec.model_dump() if hasattr(resource.spec, "model_dump") else {}
@@ -112,22 +122,31 @@ def _build_resource_response(resource: Resource) -> ResourceResponse:
     )
 
 
+# --- Endpoints ---
+
+
 @router.post(
     "",
     response_model=ResourceResponse,
     status_code=201,
     summary="Create a new resource",
     description="Request provisioning of a new infrastructure resource. "
-    "The resource will be validated against all Well-Architected pillars.",
+    "Users can only create resources for their own team.",
 )
 async def create_resource(
     request: Request,
     body: CreateResourceRequest,
+    user_ctx: UserContext = Depends(get_current_user),
 ) -> ResourceResponse:
-    """Create a new resource through the platform via the orchestrator."""
-    actor = getattr(request.state, "user", "anonymous")
+    """Create a new resource — users can only create for their own team."""
+    # Users can only create for their own team; admins can create for any team
+    if not user_ctx.is_admin and body.team != user_ctx.team:
+        raise HTTPException(
+            status_code=403,
+            detail=f"You can only create resources for your team ('{user_ctx.team}'). "
+            f"Requested team: '{body.team}'",
+        )
 
-    # Build the domain resource
     resource = Resource(
         kind=body.kind,
         team=body.team,
@@ -136,7 +155,7 @@ async def create_resource(
         size=body.size,
         spec=body.spec,
         metadata=ResourceMetadata(
-            created_by=actor,
+            created_by=user_ctx.user,
             cost_tags=CostTags(
                 team=body.team,
                 environment=body.environment,
@@ -149,13 +168,11 @@ async def create_resource(
         ),
     )
 
-    # Delegate to orchestrator for full validation + approval pipeline
     orchestrator = _get_orchestrator()
     existing = list(_resources.values())
-    result = await orchestrator.submit_request(resource, existing_resources=existing, actor=actor)
+    result = await orchestrator.submit_request(resource, existing_resources=existing, actor=user_ctx.user)
 
     if not result.success:
-        # Determine the right error code based on which step failed
         if result.step == "validation":
             raise HTTPException(
                 status_code=422,
@@ -178,37 +195,28 @@ async def create_resource(
                 },
             )
         if result.step == "quota":
-            raise HTTPException(
-                status_code=429,
-                detail={
-                    "error": "quota_exceeded",
-                    "message": result.error,
-                },
-            )
-        raise HTTPException(
-            status_code=422,
-            detail={"error": "request_failed", "message": result.error},
-        )
+            raise HTTPException(status_code=429, detail={"error": "quota_exceeded", "message": result.error})
+        raise HTTPException(status_code=422, detail={"error": "request_failed", "message": result.error})
 
-    # Store the resource
     _resources[resource.id] = resource
-
     return _build_resource_response(resource)
 
 
 @router.post(
     "/{resource_id}/approve",
     response_model=ResourceResponse,
-    summary="Approve a resource",
-    description="Manually approve a resource that requires approval.",
+    summary="Approve a resource (admin only)",
+    description="Manually approve a resource. Requires admin or platform-admin role.",
 )
-async def approve_resource(request: Request, resource_id: str) -> ResourceResponse:
-    """Manually approve a resource request."""
+async def approve_resource(
+    resource_id: str,
+    user_ctx: UserContext = Depends(require_admin),
+) -> ResourceResponse:
+    """Approve a resource — admin only."""
     resource = _get_resource_or_404(resource_id)
-    actor = getattr(request.state, "user", "anonymous")
 
     orchestrator = _get_orchestrator()
-    result = await orchestrator.approve(resource, actor=actor)
+    result = await orchestrator.approve(resource, actor=user_ctx.user)
 
     if not result.success:
         raise HTTPException(status_code=409, detail=result.error)
@@ -217,28 +225,58 @@ async def approve_resource(request: Request, resource_id: str) -> ResourceRespon
 
 
 @router.post(
+    "/{resource_id}/reject",
+    status_code=200,
+    summary="Reject a resource (admin only)",
+    description="Reject a resource request with a reason. Requires admin role.",
+)
+async def reject_resource(
+    resource_id: str,
+    reason: str = Query(..., description="Reason for rejection"),
+    user_ctx: UserContext = Depends(require_admin),
+) -> dict[str, Any]:
+    """Reject a resource — admin only. Transitions to FAILED."""
+    resource = _get_resource_or_404(resource_id)
+
+    if resource.status != ResourceStatus.VALIDATED:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Can only reject resources in 'validated' state. Current: '{resource.status}'",
+        )
+
+    from core.state_machine import ResourceStateMachine
+
+    ResourceStateMachine.fail(resource, reason=f"Rejected by {user_ctx.user}: {reason}", actor=user_ctx.user)
+
+    return {
+        "id": resource.id,
+        "status": resource.status,
+        "message": f"Resource rejected by {user_ctx.user}",
+        "reason": reason,
+    }
+
+
+@router.post(
     "/{resource_id}/provision",
     status_code=202,
     summary="Start provisioning",
-    description="Trigger provisioning for an approved resource. "
-    "This is an async operation — the resource will transition through states.",
+    description="Trigger provisioning for an approved resource. Users can provision their team's resources.",
 )
-async def provision_resource(request: Request, resource_id: str) -> dict[str, Any]:
-    """Start provisioning an approved resource."""
+async def provision_resource(
+    resource_id: str,
+    user_ctx: UserContext = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Start provisioning — users for own team, admins for any."""
     resource = _get_resource_or_404(resource_id)
-    actor = getattr(request.state, "user", "anonymous")
+    _enforce_team_access(user_ctx, resource)
 
     orchestrator = _get_orchestrator()
-    result = await orchestrator.start_provisioning(resource, actor=actor)
+    result = await orchestrator.start_provisioning(resource, actor=user_ctx.user)
 
     if not result.success:
         raise HTTPException(
             status_code=409,
-            detail={
-                "error": "provisioning_failed",
-                "message": result.error,
-                "step": result.step,
-            },
+            detail={"error": "provisioning_failed", "message": result.error, "step": result.step},
         )
 
     return {
@@ -253,22 +291,27 @@ async def provision_resource(request: Request, resource_id: str) -> dict[str, An
     "",
     response_model=ResourceListResponse,
     summary="List resources",
-    description="List all resources, optionally filtered by team, environment, or status.",
+    description="Users see only their team's resources. Admins see all.",
 )
 async def list_resources(
-    team: str | None = Query(None, description="Filter by team"),
+    user_ctx: UserContext = Depends(get_current_user),
+    team: str | None = Query(None, description="Filter by team (admin only for other teams)"),
     environment: Environment | None = Query(None, description="Filter by environment"),
     status: ResourceStatus | None = Query(None, description="Filter by status"),
     kind: ResourceKind | None = Query(None, description="Filter by resource kind"),
     page: int = Query(1, ge=1, description="Page number"),
     page_size: int = Query(20, ge=1, le=100, description="Items per page"),
 ) -> ResourceListResponse:
-    """List resources with optional filters."""
+    """List resources — team-scoped for users, all for admins."""
     results = list(_resources.values())
 
-    # Apply filters
-    if team:
+    # Team scoping: users can only see their own team
+    if not user_ctx.is_admin:
+        results = [r for r in results if r.team == user_ctx.team]
+    elif team:
         results = [r for r in results if r.team == team]
+
+    # Apply other filters
     if environment:
         results = [r for r in results if r.environment == environment]
     if status:
@@ -292,14 +335,46 @@ async def list_resources(
 
 
 @router.get(
+    "/pending",
+    response_model=ResourceListResponse,
+    summary="List pending approvals (admin only)",
+    description="List all resources waiting for manual approval.",
+)
+async def list_pending_approvals(
+    user_ctx: UserContext = Depends(require_admin),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+) -> ResourceListResponse:
+    """Admin approval queue — all resources in VALIDATED state."""
+    pending = [r for r in _resources.values() if r.status == ResourceStatus.VALIDATED]
+
+    total = len(pending)
+    start = (page - 1) * page_size
+    end = start + page_size
+    page_items = pending[start:end]
+
+    return ResourceListResponse(
+        items=[_build_resource_response(r) for r in page_items],
+        total=total,
+        page=page,
+        page_size=page_size,
+        has_next=end < total,
+    )
+
+
+@router.get(
     "/{resource_id}",
     response_model=ResourceResponse,
     summary="Get a resource",
-    description="Get details of a specific resource by ID.",
+    description="Get details of a specific resource. Users can only view their team's resources.",
 )
-async def get_resource(resource_id: str) -> ResourceResponse:
-    """Get a single resource by ID."""
+async def get_resource(
+    resource_id: str,
+    user_ctx: UserContext = Depends(get_current_user),
+) -> ResourceResponse:
+    """Get a resource — team-scoped for users."""
     resource = _get_resource_or_404(resource_id)
+    _enforce_team_access(user_ctx, resource)
     return _build_resource_response(resource)
 
 
@@ -307,46 +382,50 @@ async def get_resource(resource_id: str) -> ResourceResponse:
     "/{resource_id}",
     status_code=202,
     summary="Decommission a resource",
-    description="Begin decommissioning a resource. The resource will be cleaned up asynchronously.",
+    description="Users can decommission their team's dev resources. Admins can decommission any.",
 )
-async def delete_resource(request: Request, resource_id: str) -> dict[str, Any]:
-    """Decommission a resource via the orchestrator."""
+async def delete_resource(
+    resource_id: str,
+    user_ctx: UserContext = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Decommission — users only dev resources, admins any."""
     resource = _get_resource_or_404(resource_id)
-    actor = getattr(request.state, "user", "anonymous")
+
+    # Authorization check
+    if not user_ctx.can_delete_resource(resource.team, resource.environment):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"You can only decommission your own team's development resources. "
+                f"This is a '{resource.environment}' resource belonging to team '{resource.team}'."
+            ),
+        )
 
     if resource.status in (ResourceStatus.DELETED, ResourceStatus.DECOMMISSIONING):
-        raise HTTPException(
-            status_code=409,
-            detail=f"Resource is already in '{resource.status}' state",
-        )
+        raise HTTPException(status_code=409, detail=f"Resource is already in '{resource.status}' state")
 
     orchestrator = _get_orchestrator()
-    result = await orchestrator.decommission(resource, actor=actor)
+    result = await orchestrator.decommission(resource, actor=user_ctx.user)
 
     if not result.success:
-        raise HTTPException(
-            status_code=409,
-            detail=result.error,
-        )
+        raise HTTPException(status_code=409, detail=result.error)
 
-    return {
-        "id": resource.id,
-        "status": resource.status,
-        "message": result.message,
-    }
+    return {"id": resource.id, "status": resource.status, "message": result.message}
 
 
 @router.get(
     "/{resource_id}/compliance",
     response_model=ComplianceResponse,
     summary="Get compliance status",
-    description="Get the Well-Architected compliance status for a resource.",
 )
-async def get_compliance(resource_id: str) -> ComplianceResponse:
-    """Get Well-Architected compliance for a resource."""
+async def get_compliance(
+    resource_id: str,
+    user_ctx: UserContext = Depends(get_current_user),
+) -> ComplianceResponse:
+    """Get compliance — team-scoped for users."""
     resource = _get_resource_or_404(resource_id)
+    _enforce_team_access(user_ctx, resource)
 
-    # Run compliance check
     wa_result = validate_well_architected(resource)
 
     pillars: dict[str, PillarComplianceResponse] = {}
@@ -381,14 +460,15 @@ async def get_compliance(resource_id: str) -> ComplianceResponse:
     "/{resource_id}/events",
     response_model=EventListResponse,
     summary="Get resource events",
-    description="Get the event history for a resource.",
 )
 async def get_resource_events(
     resource_id: str,
+    user_ctx: UserContext = Depends(get_current_user),
     limit: int = Query(50, ge=1, le=200),
 ) -> EventListResponse:
-    """Get events for a resource."""
-    _get_resource_or_404(resource_id)  # Verify resource exists
+    """Get events — team-scoped for users."""
+    resource = _get_resource_or_404(resource_id)
+    _enforce_team_access(user_ctx, resource)
 
     event_bus = get_event_bus()
     events = event_bus.get_events(resource_id=resource_id, limit=limit)
@@ -396,13 +476,7 @@ async def get_resource_events(
     return EventListResponse(
         resource_id=resource_id,
         events=[
-            EventResponse(
-                id=e.id,
-                type=e.type,
-                timestamp=e.timestamp,
-                actor=e.actor,
-                payload=e.payload,
-            )
+            EventResponse(id=e.id, type=e.type, timestamp=e.timestamp, actor=e.actor, payload=e.payload)
             for e in events
         ],
         total=len(events),

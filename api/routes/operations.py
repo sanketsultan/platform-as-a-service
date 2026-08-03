@@ -1,19 +1,19 @@
 """
-Operations API routes.
+Operations API routes — protected by role.
 
-Provides endpoints to view and trigger automated operations:
-- List registered operations
-- Trigger an operation on-demand
-- View operation results
+- List operations: admin+
+- Run operations: platform-admin only
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 
+from api.dependencies import require_admin, require_platform_admin
 from api.routes.resources import _resources
+from core.rbac import UserContext
 from operations import create_default_runner
 
 router = APIRouter(prefix="/api/v1/operations", tags=["operations"])
@@ -21,22 +21,25 @@ router = APIRouter(prefix="/api/v1/operations", tags=["operations"])
 
 @router.get(
     "",
-    summary="List operations",
+    summary="List operations (admin+)",
     description="List all registered automated operations and their schedules.",
 )
-async def list_operations() -> list[dict[str, str]]:
-    """List all available operations."""
+async def list_operations(user_ctx: UserContext = Depends(require_admin)) -> list[dict[str, str]]:
+    """List all available operations — admin and above."""
     runner = create_default_runner()
     return runner.list_operations()
 
 
 @router.post(
     "/{operation_name}/run",
-    summary="Run an operation",
+    summary="Run an operation (platform-admin only)",
     description="Trigger an operation on-demand. Scans all active resources.",
 )
-async def run_operation(operation_name: str) -> dict[str, Any]:
-    """Run a specific operation against all resources."""
+async def run_operation(
+    operation_name: str,
+    user_ctx: UserContext = Depends(require_platform_admin),
+) -> dict[str, Any]:
+    """Run a specific operation — platform-admin only."""
     runner = create_default_runner()
     resources = list(_resources.values())
 
@@ -50,11 +53,11 @@ async def run_operation(operation_name: str) -> dict[str, Any]:
 
 @router.post(
     "/run-all",
-    summary="Run all operations",
+    summary="Run all operations (platform-admin only)",
     description="Trigger all registered operations. Returns combined results.",
 )
-async def run_all_operations() -> dict[str, Any]:
-    """Run all operations against all resources."""
+async def run_all_operations(user_ctx: UserContext = Depends(require_platform_admin)) -> dict[str, Any]:
+    """Run all operations — platform-admin only."""
     runner = create_default_runner()
     resources = list(_resources.values())
 
