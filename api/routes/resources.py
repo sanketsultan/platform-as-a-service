@@ -143,8 +143,7 @@ async def create_resource(
     if not user_ctx.is_admin and body.team != user_ctx.team:
         raise HTTPException(
             status_code=403,
-            detail=f"You can only create resources for your team ('{user_ctx.team}'). "
-            f"Requested team: '{body.team}'",
+            detail=f"You can only create resources for your team ('{user_ctx.team}'). Requested team: '{body.team}'",
         )
 
     resource = Resource(
@@ -246,7 +245,7 @@ async def reject_resource(
 
     from core.state_machine import ResourceStateMachine
 
-    ResourceStateMachine.fail(resource, reason=f"Rejected by {user_ctx.user}: {reason}", actor=user_ctx.user)
+    ResourceStateMachine.fail(resource, f"Rejected by {user_ctx.user}: {reason}", actor=user_ctx.user)
 
     return {
         "id": resource.id,
@@ -476,8 +475,7 @@ async def get_resource_events(
     return EventListResponse(
         resource_id=resource_id,
         events=[
-            EventResponse(id=e.id, type=e.type, timestamp=e.timestamp, actor=e.actor, payload=e.payload)
-            for e in events
+            EventResponse(id=e.id, type=e.type, timestamp=e.timestamp, actor=e.actor, payload=e.payload) for e in events
         ],
         total=len(events),
     )
